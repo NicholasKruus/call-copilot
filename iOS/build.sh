@@ -42,7 +42,8 @@ case $target in
     xcrun devicectl list devices --json-output $json >/dev/null 2>&1 || true
     device=$(/usr/bin/python3 -c 'import json,sys
 d = json.load(open(sys.argv[1])).get("result", {}).get("devices", [])
-print(next((x["identifier"] for x in d if x.get("hardwareProperties", {}).get("deviceType") == "iPhone"), ""))' $json)
+print(next((x["identifier"] for x in d if x.get("hardwareProperties", {}).get("deviceType") == "iPhone"
+            and x["hardwareProperties"].get("reality") == "physical"), ""))' $json)
     rm -f $json
     [[ -n $device ]] || { echo "No iPhone found. Connect it, unlock it and tap Trust."; exit 1; }
     xcrun devicectl device install app --device $device $app
