@@ -1,17 +1,36 @@
 import Foundation
 
 enum Config {
-    /// Where Claude Code's native installer and Homebrew put `claude`. The first that resolves to a binary signed by
-    /// Anthropic is used (ClaudeBinary), because anything the app spawns inherits its microphone and system-audio
-    /// permissions.
-    static let claudeCandidates = ["~/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
-        .map { NSString(string: $0).expandingTildeInPath }
-    /// Anthropic's Developer ID team. A `claude` signed by anyone else is refused.
-    static let claudeRequirement = #"anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW""#
+    /// Your home folder, from the user database. Not $HOME or CFFIXED_USER_HOME: any program can start the app with
+    /// those set (`open --env`), and they would move where it reads its settings, looks for `claude` and points
+    /// claude's own home.
+    static let home = String(cString: getpwuid(getuid())!.pointee.pw_dir)
+    /// Your private temporary folder as the system assigns it, not $TMPDIR, for the same reason.
+    static let tempDir: String = {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let n = confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count)
+        precondition(n > 0 && n <= buf.count, "no temporary folder for this user")
+        return String(cString: buf)
+    }()
 
-    /// The user's watchers and options (Settings.swift). Created from Resources/default-settings.json on first launch.
-    static let settingsURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Call Copilot/settings.json")
+    /// Where Claude Code's native installer and Homebrew put `claude`. The first that is Claude Code signed by
+    /// Anthropic is used (ClaudeBinary), because anything the app starts inherits its microphone and system-audio
+    /// permissions.
+    static let claudeCandidates = [home + "/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+    /// Claude Code's own designated requirement: its identifier, signed with Anthropic's Developer ID. Anything else,
+    /// including Anthropic's other apps, is refused.
+    static let claudeRequirement = #"identifier "com.anthropic.claude-code" and anchor apple generic"#
+        + #" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"#
+        + #" and certificate leaf[subject.OU] = "Q6L2SF6YDW""#
+
+    /// The user's watchers and options (Settings.swift, limited by BuiltIn.swift). Created from the built-in settings
+    /// on first launch.
+    static let settingsURL: URL = {
+        #if CALLCOPILOT_TESTS
+        if let dir = testValue("--test-settings") { return URL(fileURLWithPath: dir).appendingPathComponent("settings.json") }
+        #endif
+        return URL(fileURLWithPath: home + "/Library/Application Support/Call Copilot/settings.json")
+    }()
 
     /// Seconds between transcript chunks sent to Claude. A typed ask goes at once.
     static let sendInterval: TimeInterval = 12
@@ -53,21 +72,36 @@ enum Config {
         ("Cisco-Systems.Spark", "Webex"),
     ]
 
-    static let logURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Logs/CallCopilot.log")
+    static let logURL = URL(fileURLWithPath: home + "/Library/Logs/CallCopilot.log")
 
-    /// Test switches work only alongside a --test-* argument, so an environment variable alone can't change
-    /// what the installed app does.
+    /// The --test-* switches exist only in development builds (`./build.sh --test`; the installed app is built
+    /// without them), and there work only alongside a --test-* argument, so no argument or environment variable can
+    /// change what the installed app does.
+    #if CALLCOPILOT_TESTS
     static let isTestRun = CommandLine.arguments.contains { $0.hasPrefix("--test-") }
     static let showInCapture = isTestRun && ProcessInfo.processInfo.environment["CALLCOPILOT_TEST_SHOW_IN_CAPTURE"] != nil
+    #else
+    static let isTestRun = false
+    static let showInCapture = false
+    #endif
+
+    #if CALLCOPILOT_TESTS
+    /// The argument after a test switch.
+    static func testValue(_ flag: String) -> String? {
+        let a = CommandLine.arguments
+        guard isTestRun, let i = a.firstIndex(of: flag), i + 1 < a.count else { return nil }
+        return a[i + 1]
+    }
+    #endif
 }
 
 private let logQueue = DispatchQueue(label: "call-copilot.log")
 
-/// Event log. Never pass transcript text or Claude's replies here: the log outlives the call.
+/// Event log. Never pass transcript text or Claude's replies here: the log outlives the call. Test runs log to
+/// stderr only, so they stay out of the app's log.
 func log(_ message: String) {
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
-    if Config.isTestRun { FileHandle.standardError.write(line.data(using: .utf8)!) }
+    if Config.isTestRun { FileHandle.standardError.write(line.data(using: .utf8)!); return }
     logQueue.async {
         guard let f = fopen(Config.logURL.path, "a") else { return }
         fputs(line, f)
@@ -85,18 +119,22 @@ func trimLog() {
     try? Data(tail).write(to: url)
 }
 
-/// Environment for child `claude` processes: an allowlist, so nothing set in launchd's environment (a proxy, a
-/// different API endpoint) reaches them.
-func childEnvironment(extra: [String: String] = [:]) -> [String: String] {
-    let src = ProcessInfo.processInfo.environment
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
+/// Environment for child `claude` processes, built from the user database and the system rather than passed on, so
+/// nothing set in the app's own environment (another API endpoint, a proxy, NODE_OPTIONS, BUN_*, a moved home or
+/// temporary folder) reaches them. PATH holds only system folders, which other programs can't write to, in case
+/// claude starts a tool by name. Only the locale passes through.
+func childEnvironment() -> [String: String] {
+    let user = String(cString: getpwuid(getuid())!.pointee.pw_name)
     var env: [String: String] = [
-        "HOME": home,
-        "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": Config.home,
+        "USER": user,
+        "LOGNAME": user,
+        "TMPDIR": Config.tempDir,
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
     ]
-    for k in ["USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"] {
+    let src = ProcessInfo.processInfo.environment
+    for k in ["LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"] {
         if let v = src[k] { env[k] = v }
     }
-    env.merge(extra) { _, new in new }
     return env
 }

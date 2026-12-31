@@ -83,13 +83,20 @@ work) and the panel says what's wrong; curly quotes from a text editor are fine.
   limited to `trustedSites` (each entry covers the site and its subdomains), plus a few documentation sites Claude Code
   always allows. The default list leaves out places anyone can publish, such as university home pages (see "Privacy
   and safety").
-- `reference`: an `https://` address or a file path, loaded by the app when a call starts: at most 5 MB, cut to
-  150,000 characters, skipped if it takes over 20 s. Web lists are fetched at most once a day and kept in
-  `~/Library/Caches/Call Copilot`. A JSON list of items with `id` and `name` (and optionally `url`), as `items` or at
-  the top level, lets cards point at exact items: the app shows an item only if it's really in that watcher's list,
-  with its real name and link. Any other text works as background.
+- `reference`: an `https://` address or a file path (on the Mac, only a list built into the app; see below), loaded
+  by the app when a call starts: at most 5 MB, cut to 150,000 characters, skipped if it takes over 20 s. Web lists are
+  fetched at most once a day and kept in `~/Library/Caches/Call Copilot`. A JSON list of items with `id` and `name`
+  (and optionally `url`), as `items` or at the top level, lets cards point at exact items: the app shows an item only
+  if it's really in that watcher's list, with its real name and link. Any other text works as background.
 - `enabled: false` turns a watcher off without deleting it. `aboutMe` is optional context.
-- `model` and `effort` are passed to Claude Code. A smaller model uses less of your plan.
+- `model` and `effort` are passed to Claude Code. A smaller model uses less of your plan. On the Mac they must be a
+  model name and one of low, medium, high, xhigh or max; otherwise the default is used and the panel says so.
+
+**Built-in limits (Mac).** Any program on your Mac can edit settings.json, and the app hears your calls, so the file
+can narrow what a call reaches but not widen it: `trustedSites` may leave sites out but not add them, `reference` must
+be one of the built-in lists, and `web` works only because a built-in watcher has it. The built-in settings and the
+prompt are `Shared/default-settings.json` and `Shared/prompt.txt`, compiled into the app; to add a site or a list, edit
+the first and run `./build.sh --install` (macOS then asks for the microphone again). The panel says what was left out.
 
 ## iPhone
 
@@ -174,8 +181,14 @@ cent. Sonnet and Haiku cost less.
 - **Trusted sites must be specific.** Entries that would cover sites anyone can register (such as "com" or "co.uk"),
   or that aren't a plain site name, are left out, and the panel says so when listening starts.
 - **Only Anthropic's Claude Code runs.** Anything the app launches inherits its microphone and system-audio access, so
-  it checks that `claude` is signed by Anthropic before starting it. The app uses Apple's hardened runtime, so other
-  code can't load into it.
+  it starts `claude` suspended and lets it run only once the running process checks out as Claude Code signed by
+  Anthropic, so a file swapped in after a check can't run. `claude` gets a short, fixed environment (none of yours:
+  no proxy, API address, Node or Bun options), with only system folders on its PATH. The app uses Apple's hardened
+  runtime, so other code can't load into it, and its prompt and built-in settings are compiled into it rather than
+  kept as files beside it.
+- **Settings other programs can change.** settings.json is an ordinary file, so it can't widen what a call reaches
+  (see "Built-in limits"). A program that edits it can still change what the watchers ask for, and so what the cards
+  say, but not which program runs, which sites can be opened or which files are read.
 - **Screen sharing:** the panel and ask bar ask macOS to keep them out of captures. On macOS 27, a full-display
   ScreenCaptureKit capture (what Zoom and Meet use) didn't include them; check with your own setup before relying on it.
 
@@ -190,9 +203,14 @@ stretches your plan further. The log shows the running total for each call.
 ## Development
 
     ./build.sh                       # build.noindex/Call Copilot.app (the .noindex keeps Spotlight from offering a second copy)
+    ./build.sh --test                # the same, with the --test-* switches below (the installed app has none)
     ./build.sh --install             # also replace ~/Applications/Call Copilot.app and open it
 
-Checks that need no microphone (each needs its `--test-*` argument):
+Checks that need no microphone, in a `--test` build. Add `--test-settings <folder>` to use the settings.json in that
+folder instead of yours.
+
+    # Offline checks of the built-in limits, claude's environment and the check before claude runs
+    "build.noindex/Call Copilot.app/Contents/MacOS/CallCopilot" --test-selftest --test-settings "$(mktemp -d)"
 
     # Transcribe a file as "Them", run your watchers, print the cards
     "build.noindex/Call Copilot.app/Contents/MacOS/CallCopilot" --test-file call.aiff --ask "What should I follow up on?"

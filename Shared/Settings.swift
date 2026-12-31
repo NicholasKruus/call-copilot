@@ -23,7 +23,8 @@ struct Watcher: Codable {
 }
 
 /// The user's watchers and options, in settings.json (Config.settingsURL). Read at the start of every call, so edits
-/// apply from the next call without a rebuild. The Mac and iPhone apps share this format.
+/// apply from the next call without a rebuild. The Mac and iPhone apps share this format; the Mac app keeps what the
+/// file can widen within its built-in settings (Sources/BuiltIn.swift).
 struct Settings: Codable {
     var model: String?
     var effort: String?
@@ -43,18 +44,19 @@ struct Settings: Codable {
     var effortLevel: String { effort ?? "low" }
     var budget: Double { max(sessionBudget ?? 10, 0.5) }
 
-    /// Loads the settings, creating the file from the bundled defaults the first time. A file that can't be read
-    /// runs no watchers (asks only), never the defaults, so a typo can't switch on watchers or web access the user
-    /// turned off; the error is returned so the panel can say so.
-    static func load() -> (Settings, String?) {
+    /// Loads the settings, creating the file from `defaults` (the bundled default-settings.json unless given) the
+    /// first time. A file that can't be read runs no watchers (asks only), never the defaults, so a typo can't switch
+    /// on watchers or web access the user turned off; the error is returned so the panel can say so.
+    static func load(defaults: Data? = Bundle.main.url(forResource: "default-settings", withExtension: "json")
+        .flatMap { try? Data(contentsOf: $0) }) -> (Settings, String?) {
         let fm = FileManager.default
         let url = Config.settingsURL
         if !fm.fileExists(atPath: url.path) {
-            guard let defaults = Bundle.main.url(forResource: "default-settings", withExtension: "json") else {
+            guard let defaults else {
                 return (Settings(), "The app is missing its default settings, so no watchers are running. Rebuild it with build.sh.")
             }
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.copyItem(at: defaults, to: url)
+            try? defaults.write(to: url, options: .withoutOverwriting)
             log("settings: created \(url.path)")
         }
         guard let data = try? Data(contentsOf: url) else {

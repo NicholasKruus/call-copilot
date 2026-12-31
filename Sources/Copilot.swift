@@ -130,15 +130,11 @@ final class Copilot: ObservableObject {
         inFlightLines = []
         pending = []; queuedAsk = nil; inFlightAsk = nil; busy = false; asking = false
         restarts = 0; deadTapRebuiltAt = nil
-        let (loaded, settingsError) = Settings.load()
+        let (loaded, settingsNote) = Self.callSettings()
         settings = loaded
         watchers = loaded.activeWatchers
-        setupNote = settingsError
+        setupNote = settingsNote
         rules = CardRules(watchers: watchers, trusted: loaded.isTrusted)
-        if !loaded.rejectedSites.isEmpty {
-            setupNote = [setupNote, "Left out of trusted sites: " + loaded.rejectedSites.joined(separator: ", ") + "."]
-                .compactMap { $0 }.joined(separator: " ")
-        }
         referenceMessage = nil; referencesReady = false
         toolInputs = [:]
         themIsAllAudio = testFiles.isEmpty && processes.isEmpty
@@ -324,9 +320,22 @@ final class Copilot: ObservableObject {
         }
     }
 
-    private func systemPrompt() -> String? {
-        guard let template = SystemPrompt.bundledTemplate() else { return nil }
-        return SystemPrompt.make(template: template, settings: settings, watchers: watchers, setting: Self.promptSetting)
+    /// A call's settings: settings.json within the built-in limits (BuiltIn.swift), and a note for the panel about
+    /// anything wrong with the file or left out of it.
+    static func callSettings() -> (Settings, String?) {
+        let (file, error) = Settings.load(defaults: Embedded.defaultSettings)
+        let (limited, limits) = file.limitedToBuiltIn()
+        limits.forEach { log("settings: \($0)") }
+        var notes = [error].compactMap { $0 }
+        if !file.rejectedSites.isEmpty {
+            notes.append("Left out of trusted sites: " + file.rejectedSites.joined(separator: ", ") + ".")
+        }
+        notes += limits
+        return (limited, notes.isEmpty ? nil : notes.joined(separator: " "))
+    }
+
+    private func systemPrompt() -> String {
+        SystemPrompt.make(template: BuiltIn.prompt, settings: settings, watchers: watchers, setting: Self.promptSetting)
     }
 
     /// Where the transcript comes from, for the prompt.
@@ -378,7 +387,7 @@ final class Copilot: ObservableObject {
     // MARK: Claude session
 
     private func startSession(gen: Int) {
-        guard let prompt = systemPrompt() else { turnError = "prompt.txt is missing from the app"; return }
+        let prompt = systemPrompt()
         let s = ClaudeSession(settings: settings)
         s.onToolUse = { [weak self] id, name, input in self?.toolInputs[id] = (name, input) }
         s.onToolResult = { [weak self] id, content, isError in self?.noteToolResult(id, content, isError) }

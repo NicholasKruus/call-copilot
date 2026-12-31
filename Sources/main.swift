@@ -150,7 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func askItem() { focusAsk() }
     /// Opens settings.json in the default editor for .json files. Changes apply from the next call.
     @objc func editWatchers() {
-        _ = Settings.load() // creates the file from the defaults if it isn't there yet
+        _ = Settings.load(defaults: Embedded.defaultSettings) // creates the file from the defaults if it isn't there yet
         NSWorkspace.shared.open(Config.settingsURL)
     }
     @objc func quit() { copilot.stop(reason: "quit"); NSApp.terminate(nil) }
@@ -162,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+#if CALLCOPILOT_TESTS // development builds only (./build.sh --test)
 /// `CallCopilot --test-file <audio> [--ask <question>]`: transcribe a file as the other side of a call, run it
 /// through the same Claude session, print what the panel would show, and exit. No capture, no UI.
 final class TestRunner {
@@ -354,13 +355,31 @@ struct StageView: View {
     }
 }
 
+#endif
+
 let args = CommandLine.arguments
 let app = NSApplication.shared
+let delegate = AppDelegate()
+
+func runApp() {
+    // One copy only: a second one (say, a build opened from elsewhere) would add a second menu-bar icon.
+    let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        .filter { $0.processIdentifier != getpid() }
+    if let other = others.first {
+        log("another copy is running (pid \(other.processIdentifier)); quitting \(Bundle.main.bundlePath)")
+        exit(0)
+    }
+    app.setActivationPolicy(.accessory)
+    app.delegate = delegate
+}
+
+#if CALLCOPILOT_TESTS
 var testRunner: TestRunner?
 var previewRunner: PreviewRunner?
 var demoRunner: DemoRunner?
-let delegate = AppDelegate()
-if let i = args.firstIndex(of: "--test-file"), i + 1 < args.count {
+if args.contains("--test-selftest") {
+    SelfTest.run()
+} else if let i = args.firstIndex(of: "--test-file"), i + 1 < args.count {
     let ask = args.firstIndex(of: "--ask").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
     app.setActivationPolicy(.prohibited)
     testRunner = TestRunner(file: URL(fileURLWithPath: args[i + 1]), ask: ask)
@@ -374,14 +393,9 @@ if let i = args.firstIndex(of: "--test-file"), i + 1 < args.count {
     app.setActivationPolicy(.accessory)
     previewRunner = PreviewRunner(dark: i + 1 < args.count && args[i + 1] == "dark")
 } else {
-    // One copy only: a second one (say, a build opened from elsewhere) would add a second menu-bar icon.
-    let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
-        .filter { $0.processIdentifier != getpid() }
-    if let other = others.first {
-        log("another copy is running (pid \(other.processIdentifier)); quitting \(Bundle.main.bundlePath)")
-        exit(0)
-    }
-    app.setActivationPolicy(.accessory)
-    app.delegate = delegate
+    runApp()
 }
+#else
+runApp()
+#endif
 app.run()

@@ -14,47 +14,114 @@ private final class LineReader {
     }
 }
 
-/// Finds Claude Code and checks that it is signed by Anthropic. The app's microphone and system-audio permissions
-/// pass to every process it spawns, so a swapped or unsigned binary must not run.
+/// Starts Claude Code, and nothing else. The app's microphone and system-audio permissions pass to every process it
+/// starts, so a swapped or unsigned binary must not run. Each start is checked on the process itself: it is started
+/// suspended, its running code is checked against Claude Code's requirement (Config.claudeRequirement), and only then
+/// is it let go. Checking the process rather than the file means a file swapped between a check and the start can't
+/// slip through. The check takes ~20 ms.
 enum ClaudeBinary {
-    /// The last file that passed, by path, device, inode, size and change time (ctime, which unlike mtime can't be
-    /// set back by a user). A swapped or rewritten file is checked again (a check takes ~0.7 s).
-    private static var verified: (path: String, key: [Int])?
+    private static let requirement: SecRequirement? = {
+        var r: SecRequirement?
+        return SecRequirementCreateWithString(Config.claudeRequirement as CFString, [], &r) == errSecSuccess ? r : nil
+    }()
 
-    static func verifiedPath() throws -> String {
-        let fm = FileManager.default
-        let found = Config.claudeCandidates.filter { fm.fileExists(atPath: $0) }
+    /// A checked `claude` process, still suspended. Call `resume()` once its output is being read.
+    static func launch(_ arguments: [String], candidates: [String] = Config.claudeCandidates) throws -> ClaudeProcess {
+        let found = candidates.filter { FileManager.default.fileExists(atPath: $0) }
         guard !found.isEmpty else {
             throw CaptureError("Claude Code isn't installed. Install it with Anthropic's native installer and sign in.")
         }
         var lastError: Error?
         for candidate in found {
-            do { return try check(URL(fileURLWithPath: candidate).resolvingSymlinksInPath().path) } catch { lastError = error }
+            do { return try start(URL(fileURLWithPath: candidate).resolvingSymlinksInPath().path, arguments) }
+            catch { lastError = error }
         }
         throw lastError!
     }
 
-    private static func check(_ path: String) throws -> String {
-        var st = stat()
-        let key = stat(path, &st) == 0
-            ? [Int(st.st_dev), Int(st.st_ino), Int(st.st_size), st.st_ctimespec.tv_sec, st.st_ctimespec.tv_nsec]
-            : [-1]
-        if let v = verified, v.path == path, v.key == key { return path }
-        var code: SecStaticCode?
-        var requirement: SecRequirement?
-        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code,
-              SecRequirementCreateWithString(Config.claudeRequirement as CFString, [], &requirement) == errSecSuccess,
-              let requirement else {
-            throw CaptureError("couldn't read the signature of \(path)")
-        }
-        let status = SecStaticCodeCheckValidity(code, [], requirement)
+    private static func start(_ path: String, _ arguments: [String]) throws -> ClaudeProcess {
+        guard let requirement else { throw CaptureError("couldn't read Claude Code's signing requirement") }
+        let input = Pipe(), output = Pipe()
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_adddup2(&actions, input.fileHandleForReading.fileDescriptor, 0)
+        posix_spawn_file_actions_adddup2(&actions, output.fileHandleForWriting.fileDescriptor, 1)
+        posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
+        posix_spawn_file_actions_addchdir(&actions, Config.tempDir)
+        var attrs: posix_spawnattr_t?
+        posix_spawnattr_init(&attrs)
+        defer { posix_spawnattr_destroy(&attrs) }
+        // Suspended until checked; none of the app's other descriptors; default signal handling (the app ignores
+        // SIGPIPE, and that would otherwise carry over).
+        posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_CLOEXEC_DEFAULT
+                                               | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+        var all = sigset_t(), none = sigset_t()
+        sigfillset(&all)
+        sigemptyset(&none)
+        posix_spawnattr_setsigdefault(&attrs, &all)
+        posix_spawnattr_setsigmask(&attrs, &none)
+        let argv = ([path] + arguments).map { strdup($0) } + [nil]
+        let envp = childEnvironment().map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { (argv + envp).forEach { free($0) } }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, path, &actions, &attrs, argv, envp)
+        try? input.fileHandleForReading.close()
+        try? output.fileHandleForWriting.close()
+        guard rc == 0 else { throw CaptureError("couldn't start \(path) (\(String(cString: strerror(rc))))") }
+        var code: SecCode?
+        var status = SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &code)
+        if status == errSecSuccess, let code { status = SecCodeCheckValidity(code, [], requirement) }
         guard status == errSecSuccess else {
-            verified = nil
-            throw CaptureError("\(path) isn't Claude Code signed by Anthropic (\(status)), so it wasn't run. "
-                + "Install Claude Code with Anthropic's native installer.")
+            kill(pid, SIGKILL)
+            var ignored: Int32 = 0
+            waitpid(pid, &ignored, 0)
+            throw CaptureError("\(path) isn't Claude Code signed by Anthropic (\(status)), so it was stopped before it "
+                + "ran. Install Claude Code with Anthropic's native installer.")
         }
-        verified = (path, key)
-        return path
+        return ClaudeProcess(pid: pid, stdin: input.fileHandleForWriting, stdout: output.fileHandleForReading)
+    }
+}
+
+/// A `claude` process started by ClaudeBinary. It is reaped on the main queue when it exits.
+final class ClaudeProcess {
+    let pid: pid_t
+    let stdin: FileHandle
+    let stdout: FileHandle
+    /// Exit code, or signal number. Called on the main queue.
+    var onExit: ((Int32) -> Void)?
+    private(set) var running = true
+    private var source: DispatchSourceProcess?
+
+    fileprivate init(pid: pid_t, stdin: FileHandle, stdout: FileHandle) {
+        self.pid = pid
+        self.stdin = stdin
+        self.stdout = stdout
+    }
+
+    /// Lets the checked process run. Its exit is watched first, so a quick exit isn't missed.
+    func resume() {
+        let s = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        s.setEventHandler { [self] in // keeps this object until the process has exited
+            var status: Int32 = 0
+            waitpid(pid, &status, 0)
+            running = false
+            source?.cancel()
+            source = nil
+            onExit?(status & 0x7f == 0 ? (status >> 8) & 0xff : status & 0x7f)
+        }
+        s.resume()
+        source = s
+        kill(pid, SIGCONT)
+    }
+
+    /// SIGTERM, then SIGKILL if it hasn't quit within 3 s (a hung process may ignore SIGTERM).
+    func terminate() {
+        guard running else { return }
+        kill(pid, SIGTERM)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
+            if running { log("claude: didn't quit; killing it"); kill(pid, SIGKILL) }
+        }
     }
 }
 
@@ -76,7 +143,7 @@ final class ClaudeSession {
     private(set) var ready = false
 
     private let settings: Settings
-    private var process: Process?
+    private var process: ClaudeProcess?
     private var stdin: FileHandle?
     private let reader = LineReader()
     private var sawInit = false
@@ -85,10 +152,9 @@ final class ClaudeSession {
 
     private var expectedTools: Set<String> { settings.usesWeb ? ["WebSearch", "WebFetch"] : [] }
 
-    func start(systemPrompt: String) throws {
-        let path = try ClaudeBinary.verifiedPath()
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
+    /// The arguments for a call session: no settings, hooks, plugins, connectors or saved sessions of the user's, and
+    /// either no tools or exactly web search and opening pages on the trusted sites.
+    static func arguments(settings: Settings, systemPrompt: String) -> [String] {
         var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                     "--model", settings.modelName, "--effort", settings.effortLevel,
                     "--permission-mode", "dontAsk", // anything not explicitly allowed is refused
@@ -101,25 +167,23 @@ final class ClaudeSession {
         } else {
             args += ["--tools", ""]
         }
-        p.arguments = args
-        p.currentDirectoryURL = FileManager.default.temporaryDirectory
-        p.environment = childEnvironment()
-        p.standardError = FileHandle.nullDevice
-        let inPipe = Pipe(), outPipe = Pipe()
-        p.standardInput = inPipe
-        p.standardOutput = outPipe
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+        return args
+    }
+
+    func start(systemPrompt: String) throws {
+        let p = try ClaudeBinary.launch(Self.arguments(settings: settings, systemPrompt: systemPrompt))
+        p.stdout.readabilityHandler = { [weak self] h in
             let data = h.availableData
             guard !data.isEmpty else { return }
             DispatchQueue.main.async { self?.reader.feed(data) { self?.handle($0) } }
         }
-        p.terminationHandler = { [weak self] proc in
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            DispatchQueue.main.async { self?.onExit?("exited (\(proc.terminationStatus))", true) }
+        p.onExit = { [weak self, weak p] status in
+            p?.stdout.readabilityHandler = nil
+            self?.onExit?("exited (\(status))", true)
         }
-        try p.run()
+        p.resume()
         process = p
-        stdin = inPipe.fileHandleForWriting
+        stdin = p.stdin
         DispatchQueue.main.async { [weak self] in
             guard let self, self.process != nil else { return }
             self.ready = true
@@ -180,13 +244,7 @@ final class ClaudeSession {
         onExit = nil; onResult = nil; onReady = nil; onToolUse = nil; onToolResult = nil
         try? stdin?.close()
         stdin = nil
-        if let p = process, p.isRunning {
-            p.terminate()
-            let pid = p.processIdentifier
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { // a hung process may ignore SIGTERM
-                if p.isRunning { log("claude: didn't quit; killing it"); kill(pid, SIGKILL) }
-            }
-        }
+        process?.terminate()
         process = nil
         ready = false
     }
